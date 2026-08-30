@@ -1,0 +1,15 @@
+fastapi>=0.115
+uvicorn>=0.30
+agno>=1.0
+openai>=1.40
+pydantic>=2.7
+# MCP integration uses fastmcp's Client directly (StreamableHttpTransport)
+# rather than Agno's built-in agno.tools.mcp.MCPTools wrapper — see the
+# module docstring in api/chat.py for why. fastmcp pulls in the official
+# `mcp` SDK as its own dependency, so it is not pinned separately here.
+fastmcp>=2.0
+# Loads OPENAI_API_KEY / MONDAY_API_TOKEN from a local .env file when running
+# with `uvicorn` for local testing (api/chat.py calls load_dotenv() at
+# import time). Harmless no-op in production/Vercel, where real env vars are
+# already set by the platform and no .env file exists.
+python-dotenv>=1.0
