@@ -1,8 +1,10 @@
+import asyncio
 import contextvars
 import json
 import logging
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI
@@ -17,15 +19,21 @@ from agno.tools.decorator import tool
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 from dotenv import load_dotenv
-load_dotenv() 
+
+# dotenv_path= is set explicitly rather than calling load_dotenv() bare:
+# its default upward-directory search is frame-based and was found to
+# misfire under `uvicorn` (the reload/import machinery obscures the real
+# caller location), silently failing to find a real .env sitting right next
+# to this file. .env lives alongside chat.py (api/.env).
+load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
 
 try:
-    from system_prompt import SYSTEM_PROMPT
+    from system_prompt import build_system_prompt
 except ImportError:
     import sys
 
     sys.path.append(os.path.dirname(__file__))
-    from system_prompt import SYSTEM_PROMPT
+    from system_prompt import build_system_prompt
 
 logger = logging.getLogger("bi_agent")
 logging.basicConfig(level=logging.INFO)
@@ -131,7 +139,7 @@ async def call_monday_tool(tool_name: str, arguments_json: str = "{}") -> str:
     try:
         arguments = json.loads(arguments_json) if arguments_json else {}
     except json.JSONDecodeError:
-        return "arguments_json must be a valid JSON object string, e.g. '{\"boardId\": 5030966608}'."
+        return "arguments_json must be a valid JSON object string, e.g. '{\"boardId\": <the board id you resolved>}'."
 
     try:
         # raise_on_error=False: a failed monday.com call (bad argument, rate
@@ -155,23 +163,89 @@ async def call_monday_tool(tool_name: str, arguments_json: str = "{}") -> str:
             return str(data)
     return str(result)
 
+_resolved_ids: dict[str, str] | None = None
+_resolve_lock = asyncio.Lock()
+
+
+async def _find_board_by_title(client: Client, title: str) -> dict:
+    result = await client.call_tool(
+        "search", {"searchType": "BOARD", "searchTerm": title}, raise_on_error=False
+    )
+    if result.is_error or not result.data:
+        raise RuntimeError(f"monday.com search for board '{title}' failed: {result.data}")
+
+    data = result.data
+    # The real monday.com MCP server returns this as unstructured text
+    # content — fastmcp hands it back as a raw JSON *string*, not an
+    # already-parsed list, unless the tool declares a structured output
+    # schema. Iterating a string in Python iterates its characters, not
+    # list elements, which is exactly what broke here — parse it first.
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"monday.com search for board '{title}' returned non-JSON text: {data!r}"
+            ) from exc
+
+    # Some monday.com tool responses wrap the actual list in {"message":
+    # ..., "data": [...]} (seen elsewhere against this same API) — unwrap
+    # that shape too if present.
+    if isinstance(data, dict) and "data" in data:
+        data = data["data"]
+
+    if not isinstance(data, list):
+        raise RuntimeError(f"Unexpected search result shape for board '{title}': {data!r}")
+
+    match = next(
+        (b for b in data if isinstance(b, dict) and b.get("title") == title), None
+    )
+    if not match:
+        raise RuntimeError(f"No board titled exactly '{title}' found via monday.com search")
+    return match
+
+
+async def _resolve_board_ids() -> dict[str, str]:
+    global _resolved_ids
+    if _resolved_ids is not None:
+        return _resolved_ids
+
+    async with _resolve_lock:
+        if _resolved_ids is not None:  # re-check after acquiring the lock
+            return _resolved_ids
+
+        client = _build_mcp_client()
+        async with client:
+            work_orders = await _find_board_by_title(client, "Work Orders")
+            deals = await _find_board_by_title(client, "Deals")
+
+        _resolved_ids = {
+            "work_orders_board_id": str(work_orders["id"]),
+            "deals_board_id": str(deals["id"]),
+            "workspace_id": str(work_orders.get("workspaceId") or deals.get("workspaceId") or ""),
+        }
+        return _resolved_ids
+
+
 _agent: Agent | None = None
 
 
-def _get_agent() -> Agent:
+async def _get_agent() -> Agent:
     global _agent
     if _agent is not None:
         return _agent
 
-    openai_key = os.environ.get("OPENAI_API_KEY")
+    openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
         raise RuntimeError("OPENAI_API_KEY is not set")
+
+    ids = await _resolve_board_ids()
 
     _agent = Agent(
         name="Business Intelligence (BI) Agent",
         model=OpenAIResponses(id=OPENAI_MODEL_ID, api_key=openai_key),
         tools=[list_monday_tools, call_monday_tool],
-        instructions=SYSTEM_PROMPT,
+        instructions=build_system_prompt(**ids),
         # Injects the current server date/time into the agent's context on
         # every run, per DESIGN.md's requirement that relative dates ("this
         # quarter," "last month") resolve against the real date.
@@ -189,7 +263,7 @@ def _history_to_messages(history: list[ChatMessage]) -> list[Message]:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     try:
-        _get_agent()
+        await _get_agent()
     except Exception as exc:  # noqa: BLE001 - deliberately broad, this is best-effort warm-up
         logger.warning("Startup warm-up of the agent failed: %s", exc)
     yield
@@ -201,7 +275,7 @@ app = FastAPI(lifespan=lifespan)
 @app.post("/api/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest) -> JSONResponse:
     try:
-        agent = _get_agent()
+        agent = await _get_agent()
         mcp_client = _build_mcp_client()
     except Exception as exc:  # noqa: BLE001 - missing env var
         logger.error("Failed to initialize agent/MCP client: %s", exc, exc_info=True)
