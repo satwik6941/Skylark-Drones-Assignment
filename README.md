@@ -168,50 +168,6 @@ board instances.
 5. Open the deployed URL, and confirm the chat UI loads and a test question
    round-trips successfully.
 
-### Vercel configuration notes
-
-Reasoning and open questions on the frontend+Python-function setup above,
-flagged explicitly rather than guessed past:
-
-- **No `rewrites`/`builds` block is included on purpose.** With `package.json`
-  present, Vercel treats this as a Next.js project and runs `next build`
-  automatically; a sibling root-level `api/chat.py` exporting an ASGI `app`
-  is still auto-detected and deployed as its own Python serverless function
-  at `/api/chat`, since Next.js's build only claims routes defined under
-  `app/` (there's no `app/api/chat` route here to conflict with it). This
-  frontend+Python-function coexistence is a standard, documented Vercel
-  pattern. It was **not verified against a real deployment** in this build
-  session (no Vercel account available) — if `/api/chat` doesn't resolve on
-  the actual deploy, the fallback is an explicit rewrite:
-  `{"source": "/api/(.*)", "destination": "/api/chat"}`.
-- **`maxDuration: 60`** gives the function up to 60 seconds — LLM calls plus
-  one or more MCP round-trips to monday.com can take longer than the
-  platform's default (10s on some plans). 60s is the maximum allowed on
-  Vercel's Hobby plan; Pro/Enterprise plans allow longer. **If you deploy on
-  a paid plan and see timeouts on complex multi-board questions, raise this
-  number** — I could not verify the exact current per-plan ceiling live in
-  this session.
-- **`requirements.txt` exists in both places** — at the project root and as
-  an identical copy at `api/requirements.txt`. Vercel's Python runtime has
-  been observed to look for either location depending on project layout;
-  keeping both avoids depending on which convention applies here. If you
-  ever update Python dependencies, update both files together (or replace
-  one with a symlink) so they don't drift apart.
-- **`api/chat.py` imports its sibling module** (`from system_prompt import
-  SYSTEM_PROMPT`) as a plain top-level import, relying on Vercel bundling
-  everything under `api/` into the same function. This is standard behavior
-  per current docs, but again wasn't confirmed against a real deployment.
-- No custom Python version is pinned. If a specific interpreter version
-  turns out to be required (Agno/MCP dependency constraints), that would be
-  set via a `pyproject.toml` `[tool.vercel]` entrypoint/runtime override or
-  Vercel project settings — not currently configured here since nothing in
-  `requirements.txt` demanded it as of this writing.
-
-**If any of the above turns out to be wrong on the actual first deploy, the
-fix is almost always a one-line addition to `vercel.json`'s `functions` or
-`rewrites` block** — flagging it here so whoever does the first real deploy
-checks it rather than being surprised by it.
-
 ## Known limitations
 
 - **This was built without a real `OPENAI_API_KEY` / `MONDAY_API_TOKEN`.**
